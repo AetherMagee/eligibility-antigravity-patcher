@@ -5,10 +5,9 @@
 This repository contains a cross-platform Antigravity patcher and account manager.
 
 - `manager.py` is the application and must remain usable as a standalone Python script.
-- Core patching and scriptable commands use only the Python standard library.
-- `rich` and `questionary` are optional and are used only by the interactive menu.
+- Core patching and scriptable CLI commands use only the Python standard library when invoked directly (`python manager.py <command>`).
+- `rich` and `questionary` are optional at runtime (used only by the interactive menu) and are declared in `pyproject.toml` so `uv run python manager.py` launches the TUI out of the box.
 - `tests/test_manager.py` contains the regression and transaction tests.
-- `README.md` and `README.en.md` are equivalent Russian and English documentation.
 
 ## Required validation
 
@@ -71,12 +70,6 @@ Do not rewrite the example above as separately named prefix, branch, or tail var
 - Perform patch/status/restore testing only on temporary extracted copies.
 - Verify that restore returns the temporary file to the recognized `unpatched` state.
 - Remove temporary extraction files after validation.
-
-## Documentation
-
-- Keep `README.md` and `README.en.md` synchronized.
-- When instruction signatures change, update the corresponding ARM64 or x64 paragraphs in the technical-details sections of both files.
-- Preserve the existing Markdown/HTML structure and formatting unless the task explicitly requests a documentation redesign.
 
 ## Account-management changes
 
