@@ -127,49 +127,520 @@ def _mac_app(tmp, electron=False):
     return app, main, signature, language_server, main_js
 
 
-CLI_X64_BYTES = bytes.fromhex(
-    # CLI 1.5.28 Windows x64, offset 0x3aeff34, SHA256
-    # 6d37dca0411c925695687eadc38aa414693fa4ac6f8d91db82b768c2dd600b02.
-    "4885c90f84c7010000807908000f85bd0100004889c8e8fa6bfaff"
-    "488b0c2448898c2498000000488b4c240848894c2458"
+def _build_go_pclntab(funcs, text_start, arch="x64"):
+    """Build a valid Go 1.20+ pcHeader + funcnametab + ftab for [(name, entryoff, size), ...]."""
+    min_lc = 1 if arch == "x64" else 4
+    fntab = bytearray()
+    name_offs = []
+    for name, _, _ in funcs:
+        name_offs.append(len(fntab))
+        fntab.extend(name.encode("utf-8") + b"\0")
+    fn_off = 72
+    cu_off = fn_off + len(fntab)
+    pcln_off = (cu_off + 7) & ~7
+    nfunc = len(funcs)
+    ftab = bytearray()
+    func_structs = bytearray()
+    func_base = (nfunc + 1) * 8
+    for idx, (_, entryoff, _) in enumerate(funcs):
+        funcoff = func_base + idx * 8
+        ftab.extend(struct.pack("<II", entryoff, funcoff))
+        func_structs.extend(struct.pack("<Ii", entryoff, name_offs[idx]))
+    max_entryoff = funcs[-1][1] + funcs[-1][2]
+    ftab.extend(struct.pack("<II", max_entryoff, 0))
+    header = (
+        b"\xf1\xff\xff\xff\x00\x00"
+        + bytes((min_lc, 8))
+        + struct.pack("<8Q", nfunc, 0, text_start, fn_off, cu_off, cu_off, cu_off, pcln_off)
+    )
+    return bytes(header + fntab + b"\0" * (pcln_off - cu_off) + ftab + func_structs), max_entryoff
+
+
+def _assemble_go_funcs(specs, arch="x64"):
+    """Lay out functions sequentially at 16-byte alignment; callbacks receive {name: entryoff}."""
+    pad_unit = b"\xcc" if arch == "x64" else struct.pack("<I", 0xD503201F)
+    offsets = {}
+    cursor = 0
+    sizes = []
+    for name, body in specs:
+        offsets[name] = cursor
+        raw = body(offsets, cursor) if callable(body) else body
+        size = max(16, (len(raw) + 15) & ~15)
+        sizes.append(size)
+        cursor += size
+    code = bytearray()
+    meta = []
+    for (name, body), size in zip(specs, sizes):
+        entryoff = offsets[name]
+        raw = body(offsets, entryoff) if callable(body) else body
+        rem = size - len(raw)
+        padding = pad_unit * (rem // len(pad_unit)) + b"\x00" * (rem % len(pad_unit))
+        code.extend(raw + padding)
+        meta.append((name, entryoff, size))
+    return bytes(code), meta
+
+
+def _minimal_go_binary(fmt, arch, func_specs, text_start_mode="header", extra_text_prefix=b""):
+    """Build a minimal valid PE, ELF, or Mach-O Go binary with pclntab metadata."""
+    code_body, meta = _assemble_go_funcs(func_specs, arch=arch)
+    prefix_len = (len(extra_text_prefix) + 15) & ~15
+    code = extra_text_prefix + b"\0" * (prefix_len - len(extra_text_prefix)) + code_body
+
+    if fmt == "pe":
+        machine = 0x8664 if arch == "x64" else 0xAA64
+        image_base = 0x140000000
+        text_rva, text_foff = 0x1000, 0x200
+        text_va = image_base + text_rva + prefix_len
+        pcln_bytes, max_eoff = _build_go_pclntab(
+            meta, text_va if text_start_mode == "header" else 0, arch=arch
+        )
+        text_raw = (len(code) + 0x1FF) & ~0x1FF
+        pcln_foff = text_foff + text_raw
+        pcln_rva = text_rva + ((text_raw + 0xFFF) & ~0xFFF)
+        pcln_raw = (len(pcln_bytes) + 0x1FF) & ~0x1FF
+        mod_bytes = (
+            struct.pack("<4Q", image_base + pcln_rva, 0, text_va, text_va + max_eoff)
+            if text_start_mode == "moduledata"
+            else b""
+        )
+        mod_foff = pcln_foff + pcln_raw
+        mod_rva = pcln_rva + ((pcln_raw + 0xFFF) & ~0xFFF)
+        mod_raw = (len(mod_bytes) + 0x1FF) & ~0x1FF if mod_bytes else 0
+        sections = [
+            (b".text\0\0\0", len(code), text_rva, text_raw, text_foff, 0x60000020),
+            (b".rdata\0\0", len(pcln_bytes), pcln_rva, pcln_raw, pcln_foff, 0x40000040),
+        ]
+        if mod_bytes:
+            sections.append((b".noptrda", len(mod_bytes), mod_rva, mod_raw, mod_foff, 0xC0000040))
+        total = max(0x400, mod_foff + mod_raw) + 0x20
+        image = bytearray(total)
+        image[:2] = b"MZ"
+        struct.pack_into("<I", image, 0x3C, 0x80)
+        image[0x80:0x84] = b"PE\0\0"
+        opt_size = 0x70
+        struct.pack_into("<HHIIIHH", image, 0x84, machine, len(sections), 0, 0, 0, opt_size, 0)
+        struct.pack_into("<H", image, 0x98, 0x20B)
+        struct.pack_into("<Q", image, 0x98 + 24, image_base)
+        sec_table = 0x98 + opt_size
+        for i, (name, vsz, rva, rsz, roff, chars) in enumerate(sections):
+            off = sec_table + i * 40
+            image[off:off + 8] = name
+            struct.pack_into("<4I", image, off + 8, vsz, rva, rsz, roff)
+            struct.pack_into("<I", image, off + 36, chars)
+        image[text_foff:text_foff + len(code)] = code
+        image[pcln_foff:pcln_foff + len(pcln_bytes)] = pcln_bytes
+        if mod_bytes:
+            image[mod_foff:mod_foff + len(mod_bytes)] = mod_bytes
+        return bytearray(image)
+
+    if fmt == "elf":
+        machine = 0x3E if arch == "x64" else 0xB7
+        rel_type = 8 if arch == "x64" else 1027
+        text_foff = 0x1000
+        text_va = 0x1000 + prefix_len
+        pcln_bytes, max_eoff = _build_go_pclntab(
+            meta, text_va if text_start_mode == "header" else 0, arch=arch
+        )
+        pcln_foff = (text_foff + len(code) + 0xFFF) & ~0xFFF
+        pcln_va = pcln_foff
+        mod_foff = (pcln_foff + len(pcln_bytes) + 0xFFF) & ~0xFFF
+        mod_va = mod_foff
+        mod_size = 0x40
+        rela_foff = mod_foff + mod_size
+        rela_va = rela_foff
+        rela_bytes = bytearray()
+        mod_bytes = bytearray(mod_size)
+        if text_start_mode == "pie_rela":
+            for slot_off, target in ((0, pcln_va), (0x10, text_va), (0x18, text_va + max_eoff)):
+                rela_bytes.extend(struct.pack("<QQq", mod_va + slot_off, rel_type, target))
+        elif text_start_mode == "moduledata":
+            struct.pack_into("<Q", mod_bytes, 0, pcln_va)
+            struct.pack_into("<QQ", mod_bytes, 0x10, text_va, text_va + max_eoff)
+        shstr_foff = (rela_foff + len(rela_bytes) + 15) & ~15
+        sec_defs = [
+            ("", 0, 0, 0, 0, 0),
+            (".text", 1, 6, 0x1000, text_foff, len(code)),
+            (".lrodata", 1, 2, pcln_va, pcln_foff, len(pcln_bytes)),
+            (".go.module", 1, 3, mod_va, mod_foff, mod_size),
+        ]
+        if rela_bytes:
+            sec_defs.append((".rela.dyn", 4, 2, rela_va, rela_foff, len(rela_bytes)))
+        shstr = bytearray(b"\0")
+        name_map = {"": 0}
+        for sname, *_ in sec_defs[1:]:
+            name_map[sname] = len(shstr)
+            shstr.extend(sname.encode() + b"\0")
+        shstr_idx = len(sec_defs)
+        name_map[".shstrtab"] = len(shstr)
+        shstr.extend(b".shstrtab\0")
+        sec_defs.append((".shstrtab", 3, 0, 0, shstr_foff, len(shstr)))
+        shoff = (shstr_foff + len(shstr) + 15) & ~15
+        total = shoff + len(sec_defs) * 64 + 0x20
+        image = bytearray(total)
+        image[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<H", image, 18, machine)
+        ph_count = 2
+        struct.pack_into("<QQ", image, 32, 64, shoff)
+        struct.pack_into("<5H", image, 54, 56, ph_count, 64, len(sec_defs), shstr_idx)
+        # PT_LOAD 0: executable .text
+        struct.pack_into("<IIQQQQQQ", image, 64, 1, 5, text_foff, 0x1000, 0x1000, len(code), len(code), 0x1000)
+        # PT_LOAD 1: data/rodata covering pclntab + .go.module + .rela.dyn
+        data_sz = shstr_foff - pcln_foff
+        struct.pack_into("<IIQQQQQQ", image, 64 + 56, 1, 6, pcln_foff, pcln_va, pcln_va, data_sz, data_sz, 0x1000)
+        image[text_foff:text_foff + len(code)] = code
+        image[pcln_foff:pcln_foff + len(pcln_bytes)] = pcln_bytes
+        image[mod_foff:mod_foff + len(mod_bytes)] = mod_bytes
+        if rela_bytes:
+            image[rela_foff:rela_foff + len(rela_bytes)] = rela_bytes
+        image[shstr_foff:shstr_foff + len(shstr)] = shstr
+        for i, (sname, stype, sflags, sva, sfoff, ssz) in enumerate(sec_defs):
+            struct.pack_into("<IIQQQQ", image, shoff + i * 64, name_map[sname], stype, sflags, sva, sfoff, ssz)
+        return bytearray(image)
+
+    if fmt == "macho":
+        cputype = 0x01000007 if arch == "x64" else 0x0100000C
+        base_vm = 0x100000000
+        text_foff = 0x400
+        text_va = base_vm + text_foff + prefix_len
+        pcln_bytes, max_eoff = _build_go_pclntab(
+            meta, text_va if text_start_mode == "header" else 0, arch=arch
+        )
+        pcln_foff = (text_foff + len(code) + 0xFF) & ~0xFF
+        pcln_va = base_vm + pcln_foff
+        mod_foff = (pcln_foff + len(pcln_bytes) + 0xFF) & ~0xFF
+        mod_va = base_vm + mod_foff
+        mod_bytes = bytearray(0x40)
+        if text_start_mode == "chained":
+            # DYLD_CHAINED_PTR_64_OFFSET: bind=0, next=1, target = offset from __TEXT vmaddr
+            def _chained_off(va):
+                return ((va - base_vm) & 0xFFFFFFFFF) | (1 << 51)
+            struct.pack_into(
+                "<4Q",
+                mod_bytes,
+                0,
+                _chained_off(pcln_va),
+                0,
+                _chained_off(text_va),
+                _chained_off(text_va + max_eoff),
+            )
+        elif text_start_mode == "moduledata":
+            struct.pack_into("<4Q", mod_bytes, 0, pcln_va, 0, text_va, text_va + max_eoff)
+        total = max(0x1000, mod_foff + len(mod_bytes) + 0x20)
+        image = bytearray(total)
+        image[:4] = b"\xcf\xfa\xed\xfe"
+        nsects = 3 if text_start_mode != "anchor" else 2
+        cmd_size = 72 + nsects * 80
+        struct.pack_into("<I", image, 4, cputype)
+        struct.pack_into("<II", image, 16, 1, cmd_size)
+        pos = 32
+        struct.pack_into("<II", image, pos, 0x19, cmd_size)
+        image[pos + 8:pos + 14] = b"__TEXT"
+        struct.pack_into("<QQQQIII", image, pos + 24, base_vm, total, 0, total, 7, 5, nsects)
+        sec_specs = [
+            (b"__text", b"__TEXT", base_vm + text_foff, len(code), text_foff, 0x80000400),
+            (b"__gopclntab", b"__TEXT", pcln_va, len(pcln_bytes), pcln_foff, 0),
+        ]
+        if nsects == 3:
+            sec_specs.append((b"__go_module", b"__DATA", mod_va, len(mod_bytes), mod_foff, 0))
+        for i, (sname, segname, sva, ssz, sfoff, sflags) in enumerate(sec_specs):
+            spos = pos + 72 + i * 80
+            image[spos:spos + len(sname)] = sname
+            image[spos + 16:spos + 16 + len(segname)] = segname
+            struct.pack_into("<QQ", image, spos + 32, sva, ssz)
+            struct.pack_into("<I", image, spos + 48, sfoff)
+            struct.pack_into("<I", image, spos + 64, sflags)
+        image[text_foff:text_foff + len(code)] = code
+        image[pcln_foff:pcln_foff + len(pcln_bytes)] = pcln_bytes
+        if nsects == 3:
+            image[mod_foff:mod_foff + len(mod_bytes)] = mod_bytes
+        return bytearray(image)
+    raise ValueError(fmt)
+
+
+def _x64_getter(field_offset=8):
+    if field_offset == 0:
+        return b"\x48\x85\xc0\x74\x04\x0f\xb6\x00\xc3\x31\xc0\xc3"
+    if field_offset <= 127:
+        return b"\x48\x85\xc0\x74\x05\x0f\xb6\x40" + bytes((field_offset,)) + b"\xc3\x31\xc0\xc3"
+    return b"\x48\x85\xc0\x74\x08\x0f\xb6\x80" + struct.pack("<i", field_offset) + b"\xc3\x31\xc0\xc3"
+
+
+def _arm64_getter(field_offset=8):
+    return struct.pack("<IIII", 0xB4000040, 0x39400000 | (field_offset << 10), 0xD65F03C0, 0xD65F03C0)
+
+
+def _x64_cli_handler(reg=1, field_offset=8, extra_gap=b"\x48\x89\xc8", mid_nop=b""):
+    def build(offsets, entryoff):
+        inelig_off = offsets["google3/third_party/jetski/cli/backend/backend.IneligibilityFromResult"]
+        low = reg & 7
+        nil_chk = bytes((0x48 if reg < 8 else 0x4D, 0x85, 0xC0 | (low << 3) | low))
+        rex_b = b"\x41" if reg >= 8 else b""
+        sib = b"\x24" if low == 4 else b""
+        if field_offset == 0 and low != 5:
+            cmp_insn = rex_b + bytes((0x80, 0x38 | low)) + sib + b"\x00"
+        elif field_offset <= 127:
+            cmp_insn = rex_b + bytes((0x80, 0x78 | low)) + sib + bytes((field_offset, 0))
+        else:
+            cmp_insn = rex_b + bytes((0x80, 0xB8 | low)) + sib + struct.pack("<i", field_offset) + b"\x00"
+        body_after_call = b"\x48\x8b\x0c\x24\x48\x89\x8c\x24\xa8\x00\x00\x00"
+        prologue = b"\x49\x3b\x66\x10\x90\x90"
+        tail_from_jne = len(extra_gap) + 5 + len(body_after_call)
+        je_rel = len(cmp_insn) + len(mid_nop) + 6 + tail_from_jne
+        jne_rel = tail_from_jne
+        prefix = (
+            prologue
+            + nil_chk
+            + b"\x0f\x84" + struct.pack("<i", je_rel)
+            + cmp_insn
+            + mid_nop
+            + b"\x0f\x85" + struct.pack("<i", jne_rel)
+            + extra_gap
+        )
+        call_pos = entryoff + len(prefix)
+        call_rel = inelig_off - (call_pos + 5)
+        return prefix + b"\xe8" + struct.pack("<i", call_rel) + body_after_call + b"\xc9\xc3"
+    return build
+
+
+def _arm64_cli_handler(x_base=0, w_val=2, field_offset=8, use_cbnz=False, gap_insns=()):
+    def build(offsets, entryoff):
+        inelig_off = offsets["google3/third_party/jetski/cli/backend/backend.IneligibilityFromResult"]
+        insns = [0xF9400B90, 0xB50000E1]  # Go stack-split prologue + cbnz x1
+        body_insns = [0xF90053E0, 0xF9002FE1]
+        nil_idx = len(insns)
+        br_idx = nil_idx + 2
+        bl_idx = br_idx + 1 + len(gap_insns)
+        target_idx = bl_idx + 1 + len(body_insns)
+        insns.append(0xB4000000 | (((target_idx - nil_idx) & 0x7FFFF) << 5) | x_base)
+        insns.append(0x39400000 | (field_offset << 10) | (x_base << 5) | w_val)
+        if use_cbnz:
+            insns.append(0x35000000 | (((target_idx - br_idx) & 0x7FFFF) << 5) | w_val)
+        else:
+            insns.append(0x37000000 | (((target_idx - br_idx) & 0x3FFF) << 5) | w_val)
+        insns.extend(gap_insns)
+        bl_rel = (inelig_off - (entryoff + bl_idx * 4)) // 4
+        insns.append(0x94000000 | (bl_rel & 0x03FFFFFF))
+        insns.extend(body_insns)
+        insns.append(0xD65F03C0)
+        return struct.pack(f"<{len(insns)}I", *insns)
+    return build
+
+
+def _x64_validator(
+    reg=0, field_offset=8, near_je=False, mid_nop=b"", post_je_nop=b"", stack_slot=0x90, prefix_41=False
+):
+    def build(offsets, entryoff):
+        onboard = offsets.get("google3/third_party/jetski/language_server/auth_client/authclient.ValidateAndOnboardAccount")
+        prologue = b"\x49\x3b\x66\x10" + b"\x90" * 16
+        # Include an unrelated cmp before ValidateAndOnboardAccount to verify call narrowing.
+        if onboard is not None:
+            pre = prologue + b"\x80\x7b\x08\x00\x74\x04\x90\x90\x90\x90"
+            call_rel = onboard - (entryoff + len(pre) + 5)
+            pre += b"\xe8" + struct.pack("<i", call_rel)
+        else:
+            pre = prologue
+        if prefix_41:
+            pre += b"\x48\x83\xc1\x41"  # Ends with 0x41 before non-REX cmp [rax+8], 0
+        else:
+            pre += b"\x48\x8b\x44\x24\x40"  # Ends with 0x40 (real agy 1.5.30 bytes)
+        low = reg & 7
+        rex_b = b"\x41" if reg >= 8 else b""
+        sib = b"\x24" if low == 4 else b""
+        if field_offset == 0 and low != 5:
+            cmp_insn = rex_b + bytes((0x80, 0x38 | low)) + sib + b"\x00"
+        elif field_offset <= 127:
+            cmp_insn = rex_b + bytes((0x80, 0x78 | low)) + sib + bytes((field_offset, 0))
+        else:
+            cmp_insn = rex_b + bytes((0x80, 0xB8 | low)) + sib + struct.pack("<i", field_offset) + b"\x00"
+        store_rex = 0x49 if reg >= 8 else 0x48
+        store_sib = b"\x24" if low == 4 else b""
+        store = (
+            post_je_nop
+            + b"\x48\x8b\x94\x24" + struct.pack("<i", stack_slot)
+            + bytes((store_rex, 0x89, 0x50 | low)) + store_sib + b"\x60"
+        )
+        je_insn = (b"\x0f\x84" + struct.pack("<i", len(store))) if near_je else bytes((0x74, len(store)))
+        return pre + cmp_insn + mid_nop + je_insn + store + b"\xc9\xc3"
+    return build
+
+
+def _arm64_validator(x_base=0, w_val=3, field_offset=8, use_cbz=False):
+    def build(offsets, entryoff):
+        onboard = offsets.get("google3/third_party/jetski/language_server/auth_client/authclient.ValidateAndOnboardAccount")
+        insns = [0xF9400B90, 0xD503201F]
+        if onboard is not None:
+            bl_rel = (onboard - (entryoff + len(insns) * 4)) // 4
+            insns.append(0x94000000 | (bl_rel & 0x03FFFFFF))
+        insns.append(0x39400000 | (field_offset << 10) | (x_base << 5) | w_val)
+        if use_cbz:
+            insns.append(0x34000060 | w_val)  # cbz w_val, +3 insns
+        else:
+            insns.append(0x36000060 | w_val)  # tbz w_val, #0, +3 insns
+        # stp x3, x4, [x_base, #0x60] (token attachment into AuthResult struct)
+        insns.extend([0xA94813E3, 0xA9061003 | (x_base << 5), 0xD65F03C0])
+        return struct.pack(f"<{len(insns)}I", *insns)
+    return build
+
+
+def _shared_go_specs(arch="x64", field_offset=8):
+    getter = _x64_getter(field_offset) if arch == "x64" else _arm64_getter(field_offset)
+    stub = b"\x49\x3b\x66\x10\xc3" if arch == "x64" else struct.pack("<II", 0xF9400B90, 0xD65F03C0)
+    cli_fn = _x64_cli_handler(field_offset=field_offset) if arch == "x64" else _arm64_cli_handler(field_offset=field_offset)
+    val_fn = _x64_validator(field_offset=field_offset) if arch == "x64" else _arm64_validator(field_offset=field_offset)
+    # Include an unrelated caller of IneligibilityFromResult to verify scoping to handleAuthResult*.
+    return [
+        ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", getter),
+        ("google3/third_party/jetski/language_server/auth_client/authclient.ValidateAndOnboardAccount", stub),
+        ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", val_fn),
+        ("google3/third_party/jetski/cli/backend/backend.IneligibilityFromResult", stub),
+        ("google3/third_party/jetski/cli/backend/backend.(*ServerBackend).checkConsumerPlanEligibility", cli_fn),
+        ("google3/third_party/jetski/cli/backend/backend.(*ServerBackend).handleAuthResult.func1", cli_fn),
+        ("runtime.largePaddingFunc", (b"\x49\x3b\x66\x10" + b"\x90" * 140) if arch == "x64" else struct.pack("<36I", 0xF9400B90, *([0xD503201F] * 35))),
+    ]
+
+
+# Independent real-build byte sequences captured from official Antigravity releases.
+REAL_GET_HAS_VALID_AUTH_X64 = bytes.fromhex("4885c074050fb64008c331c0c3")
+REAL_GET_HAS_VALID_AUTH_ARM64 = bytes.fromhex("400000b400204039c0035fd6c0035fd6")
+REAL_MANAGER_1_5_30_X64 = bytes.fromhex(
+    # Linux x64 language_server & agy 1.5.30 PersonalAuthValidator.Validate ([rsp+0x90] disp32)
+    "488b442440807808007414488b94249000000048895060488b4c2448c9c3"
 )
-CLI_ARM64_BYTES = bytes.fromhex(
-    # CLI 1.5.28 Windows ARM64, offset 0x33514d8, SHA256
-    # 34c601ae6ee7e6eca0d6ae94090b77b2f12db75e3c6ae5868fda128e5335c774.
-    "e11700b5a00b00b402204039620b00373cd6fe97e04b00f9e12b00f9e0037cb2"
+REAL_MANAGER_2_38_X64 = bytes.fromhex(
+    # Windows x64 Manager 2.38.0 ([rsp+0x78] disp8)
+    "807808007409488b54247848895060c9c3"
 )
-MANAGER_X64_BYTES = bytes.fromhex(
-    # Manager 2.38.0 Windows x64, offset 0x33865f4, SHA256
-    # 4faa9277c25164c81036012c6aa1c8ebfa49e1aa482f51a0ba64cd5ef0bf9fd4.
-    "80780800743e488b54247848895060"
+REAL_EXTENSION_1_5_28_X64 = bytes.fromhex(
+    # Windows x64 Extension 1.14.0 / agy 1.5.28 ([rsp+0x70] disp8)
+    "807808007409488b54247048895060c9c3"
 )
-MANAGER_ARM64_BYTES = bytes.fromhex(
-    # Manager 2.38.0 Windows ARM64 (0x2dc6a4c) & Extension agy 1.5.28 macOS ARM64 (0x28bc688).
-    "03204039a3010036e31348a9031006a9"
-)
-EXTENSION_X64_BYTES = bytes.fromhex(
-    # Extension 1.14.0 / agy 1.5.28 Windows x64, offset 0x3137ffc, SHA256
-    # 6d37dca0411c925695687eadc38aa414693fa4ac6f8d91db82b768c2dd600b02.
-    "80780800743b488b54247048895060"
+REAL_MANAGER_ARM64 = bytes.fromhex(
+    # Windows ARM64 Manager 2.38.0 & macOS ARM64 Extension 1.5.28
+    "0320403963000036e31348a9031006a9c0035fd6"
 )
 
 
 class SignatureAndFormatTests(unittest.TestCase):
-    def test_current_signatures_recognize_original_patched_and_reject_wrong_registers(self):
-        fixtures = (
-            (manager.CLI_GATE, manager.CLI_GATE_X64, 9, CLI_X64_BYTES),
-            (manager.CLI_GATE, manager.CLI_GATE_ARM64, 8, CLI_ARM64_BYTES),
-            (manager.MANAGER_GATE, manager.MANAGER_GATE_X64, 0, MANAGER_X64_BYTES),
-            (manager.MANAGER_GATE, manager.MANAGER_GATE_ARM64, 0, MANAGER_ARM64_BYTES),
-            (manager.EXTENSION_GATE, manager.EXTENSION_GATE_X64, 0, EXTENSION_X64_BYTES),
-            (manager.EXTENSION_GATE, manager.MANAGER_GATE_ARM64, 0, MANAGER_ARM64_BYTES),
+    def test_go_symbol_gates_across_formats_arches_and_compiler_variations(self):
+        # Independent real-build machine-code fixtures (no production encoder reuse).
+        stub_x64 = b"\x49\x3b\x66\x10\xc3"
+        stub_arm = struct.pack("<II", 0xF9400B90, 0xD65F03C0)
+        real_val_cases = (
+            ("x64_mgr_latest_rsp90", "elf", "x64", REAL_GET_HAS_VALID_AUTH_X64, REAL_MANAGER_1_5_30_X64, b"\xc6\x40\x08\x01\x90\x90"),
+            ("x64_mgr_2.38_rsp78", "pe", "x64", REAL_GET_HAS_VALID_AUTH_X64, REAL_MANAGER_2_38_X64, b"\xc6\x40\x08\x01\x90\x90"),
+            ("x64_ext_1.5.28_rsp70", "pe", "x64", REAL_GET_HAS_VALID_AUTH_X64, REAL_EXTENSION_1_5_28_X64, b"\xc6\x40\x08\x01\x90\x90"),
+            ("arm64_mgr_ext", "macho", "arm64", REAL_GET_HAS_VALID_AUTH_ARM64, REAL_MANAGER_ARM64, bytes.fromhex("2300805203200039")),
         )
-        for multi, gate, offset, source in fixtures:
-            with self.subTest(target=multi.desc, arch=gate.arch):
-                self.assertEqual(multi.resolve(source, arch=gate.arch), ("unpatched", offset, gate))
-                patched = source[:offset] + gate.fix + source[offset + len(gate.fix):]
-                self.assertEqual(multi.resolve(patched, arch=gate.arch), ("patched", offset, gate))
+        for label, fmt, arch, getter_bytes, val_bytes, expected_fix in real_val_cases:
+            with self.subTest(real_validator=label):
+                raw = _minimal_go_binary(fmt, arch, [
+                    ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", getter_bytes),
+                    ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", val_bytes),
+                ])
+                for gate in (manager.MANAGER_GATE, manager.EXTENSION_GATE):
+                    state, off, match = gate.resolve(raw, arch=arch)
+                    self.assertEqual((state, match.fix), ("unpatched", expected_fix))
+                    patched = bytearray(raw)
+                    patched[off:off + len(match.fix)] = match.fix
+                    self.assertEqual(gate.resolve(patched, arch=arch), ("patched", off, match))
 
+        # Cross-format + textStart recovery matrix (PE header, ELF PIE .rela.dyn, Mach-O header/chained/anchor).
+        format_cases = (
+            ("pe", "x64", "header"),
+            ("pe", "arm64", "header"),
+            ("elf", "x64", "pie_rela"),
+            ("elf", "arm64", "pie_rela"),
+            ("macho", "arm64", "header"),
+            ("macho", "arm64", "chained"),
+            ("macho", "x64", "anchor"),
+            ("macho", "arm64", "anchor"),
+        )
+        for fmt, arch, mode in format_cases:
+            with self.subTest(fmt=fmt, arch=arch, mode=mode):
+                raw = _minimal_go_binary(fmt, arch, _shared_go_specs(arch), text_start_mode=mode)
+                for gate in (manager.CLI_GATE, manager.MANAGER_GATE, manager.EXTENSION_GATE):
+                    state, off, match = gate.resolve(raw, arch=arch)
+                    self.assertEqual(state, "unpatched")
+                    patched = bytearray(raw)
+                    patched[off:off + len(match.fix)] = match.fix
+                    self.assertEqual(gate.resolve(patched, arch=arch), ("patched", off, match))
+
+        # Compiler variation resilience: different registers, shifted field offsets, alignment NOPs, near/short jumps.
+        cli_x64_variants = (
+            ("rax_1.2", _x64_cli_handler(reg=0, extra_gap=b""), 8, b"\x48\x85\xc0\x90"),
+            ("rcx_1.5", _x64_cli_handler(reg=1, extra_gap=b"\x48\x89\xc8"), 8, b"\x48\x85\xc9\x90"),
+            ("r8_rex", _x64_cli_handler(reg=8, extra_gap=b"\x4c\x89\xc0"), 8, b"\x4d\x85\xc0\x90\x90"),
+            ("r12_sib", _x64_cli_handler(reg=12, extra_gap=b"\x4c\x89\xe0"), 8, b"\x4d\x85\xe4\x90\x90\x90"),
+            ("jcc_nop", _x64_cli_handler(reg=1, mid_nop=b"\x0f\x1f\x40\x00"), 8, b"\x48\x85\xc9\x90"),
+            ("trailing_single_nops", _x64_cli_handler(reg=1, mid_nop=b"\x90" * 3), 8, b"\x48\x85\xc9\x90"),
+            ("shifted_field_0x18", _x64_cli_handler(reg=3, field_offset=0x18), 0x18, b"\x48\x85\xdb\x90"),
+            ("shifted_field_0x120", _x64_cli_handler(reg=1, field_offset=0x120), 0x120, b"\x48\x85\xc9\x90\x90\x90\x90"),
+        )
+        for label, handler_fn, field_off, expected_fix in cli_x64_variants:
+            with self.subTest(cli_x64=label):
+                raw = _minimal_go_binary("elf", "x64", [
+                    ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", _x64_getter(field_off)),
+                    ("google3/third_party/jetski/cli/backend/backend.IneligibilityFromResult", stub_x64),
+                    ("google3/third_party/jetski/cli/backend/backend.(*ServerBackend).handleAuthResult", handler_fn),
+                ], text_start_mode="pie_rela")
+                state, off, match = manager.CLI_GATE.resolve(raw, arch="x64")
+                self.assertEqual((state, match.fix), ("unpatched", expected_fix))
+                patched = bytearray(raw)
+                patched[off:off + len(match.fix)] = match.fix
+                self.assertEqual(manager.CLI_GATE.resolve(patched, arch="x64"), ("patched", off, match))
+
+        val_x64_variants = (
+            ("rax_short_stack90", _x64_validator(reg=0, stack_slot=0x90), 8, b"\xc6\x40\x08\x01\x90\x90"),
+            ("rax_short_post_nops", _x64_validator(reg=0, post_je_nop=b"\x90" * 4), 8, b"\xc6\x40\x08\x01\x90\x90"),
+            ("rcx_near_je", _x64_validator(reg=1, near_je=True), 8, b"\xc6\x41\x08\x01\x66\x90\x66\x90\x66\x90"),
+            ("r8_rex", _x64_validator(reg=8), 8, b"\x41\xc6\x40\x08\x01\x90\x90"),
+            ("prefix_41_boundary", _x64_validator(reg=0, prefix_41=True), 8, b"\xc6\x40\x08\x01\x90\x90"),
+            ("jcc_mid_nop", _x64_validator(reg=0, mid_nop=b"\x0f\x1f\x40\x00"), 8, b"\xc6\x40\x08\x01\x0f\x1f\x40\x00\x90\x90"),
+            ("shifted_0x18", _x64_validator(reg=0, field_offset=0x18), 0x18, b"\xc6\x40\x18\x01\x90\x90"),
+        )
+        for label, val_fn, field_off, expected_fix in val_x64_variants:
+            with self.subTest(val_x64=label):
+                raw = _minimal_go_binary("pe", "x64", [
+                    ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", _x64_getter(field_off)),
+                    ("google3/third_party/jetski/language_server/auth_client/authclient.ValidateAndOnboardAccount", stub_x64),
+                    ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", val_fn),
+                ])
+                state, off, match = manager.MANAGER_GATE.resolve(raw, arch="x64")
+                self.assertEqual((state, match.fix), ("unpatched", expected_fix))
+                patched = bytearray(raw)
+                patched[off:off + len(match.fix)] = match.fix
+                self.assertEqual(manager.MANAGER_GATE.resolve(patched, arch="x64"), ("patched", off, match))
+
+        arm64_variants = (
+            ("cli_w1_tbnz", manager.CLI_GATE, _arm64_cli_handler(x_base=0, w_val=1), 8, struct.pack("<I", 0x52800021)),
+            ("cli_x8_w5_cbnz_gap", manager.CLI_GATE, _arm64_cli_handler(x_base=8, w_val=5, use_cbnz=True, gap_insns=(0xAA0803E0,)), 8, struct.pack("<I", 0x52800025)),
+            ("cli_shifted_0x18", manager.CLI_GATE, _arm64_cli_handler(x_base=2, w_val=4, field_offset=0x18), 0x18, struct.pack("<I", 0x52800024)),
+            ("val_w3_tbz", manager.MANAGER_GATE, _arm64_validator(x_base=0, w_val=3), 8, struct.pack("<II", 0x52800023, 0x39002003)),
+            ("val_x2_w9_cbz_0x18", manager.MANAGER_GATE, _arm64_validator(x_base=2, w_val=9, field_offset=0x18, use_cbz=True), 0x18, struct.pack("<II", 0x52800029, 0x39006049)),
+        )
+        for label, gate, fn_body, field_off, expected_fix in arm64_variants:
+            with self.subTest(arm64=label):
+                specs = [
+                    ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", _arm64_getter(field_off)),
+                ]
+                if gate is manager.CLI_GATE:
+                    specs += [
+                        ("google3/third_party/jetski/cli/backend/backend.IneligibilityFromResult", stub_arm),
+                        ("google3/third_party/jetski/cli/backend/backend.(*ServerBackend).handleAuthResult.func1", fn_body),
+                    ]
+                else:
+                    specs += [
+                        ("google3/third_party/jetski/language_server/auth_client/authclient.ValidateAndOnboardAccount", stub_arm),
+                        ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", fn_body),
+                    ]
+                raw = _minimal_go_binary("macho", "arm64", specs)
+                state, off, match = gate.resolve(raw, arch="arm64")
+                self.assertEqual((state, match.fix), ("unpatched", expected_fix))
+                patched = bytearray(raw)
+                patched[off:off + len(match.fix)] = match.fix
+                self.assertEqual(gate.resolve(patched, arch="arm64"), ("patched", off, match))
+
+        # Desktop token gate regression preserved
         token = bytes.fromhex("c39400d0 63c83d91 a40380d2 e39306a9 e0230191 e10740b2 e20301aa 4791ac97 e18303a9")
         tgate = manager.DESKTOP_TOKEN_GATE_ARM64
         self.assertEqual(tgate.find(token)[0], "unpatched")
@@ -177,13 +648,89 @@ class SignatureAndFormatTests(unittest.TestCase):
         with self.assertRaises(manager.SignatureAmbiguous):
             tgate.find(token + token)
 
-        for gate, bad_hex in (
-            (manager.CLI_GATE, "e21700b5a00b00b402204039620b00373cd6fe97e04b00f9e12b00f9e0037cb2"),
-            (manager.MANAGER_GATE, "03204039a4010036e31348a9031006a9"),
-            (manager.EXTENSION_GATE, "03204039a4010036e31348a9031006a9"),
-        ):
-            with self.subTest(bad_arm64=gate.desc), self.assertRaises(manager.SignatureNotFound):
-                gate.resolve(bytes.fromhex(bad_hex), arch="arm64")
+        # Safety rejections:
+        # 1) Immediate operand bytes inside movabs rdx, imm64 must NOT match as cmp+je.
+        movabs_trap = bytes.fromhex("48ba807808007406909090909090c3")
+        raw_trap = _minimal_go_binary("elf", "x64", [
+            ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", REAL_GET_HAS_VALID_AUTH_X64),
+            ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", movabs_trap),
+        ])
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.MANAGER_GATE.resolve(raw_trap, arch="x64")
+
+        # 2) Unrecognized x64 opcode inside target function fails closed.
+        raw_unknown_op = _minimal_go_binary("elf", "x64", [
+            ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", REAL_GET_HAS_VALID_AUTH_X64),
+            ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", b"\x06" + REAL_MANAGER_1_5_30_X64),
+        ])
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.MANAGER_GATE.resolve(raw_unknown_op, arch="x64")
+
+        # 3) Missing AuthResult.GetHasValidAuth fails closed instead of guessing offset 8.
+        raw_no_getter = _minimal_go_binary("pe", "x64", [
+            ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", REAL_MANAGER_2_38_X64),
+        ])
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.MANAGER_GATE.resolve(raw_no_getter, arch="x64")
+
+        # 4) ARM64 aliased base/destination register (ldrb w0,[x0,#8]) must be rejected for Validator & CLI.
+        aliased_val = struct.pack("<5I", 0x39402000, 0x36000060, 0xA94813E3, 0xA9061003, 0xD65F03C0)
+        raw_aliased_val = _minimal_go_binary("macho", "arm64", [
+            ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", REAL_GET_HAS_VALID_AUTH_ARM64),
+            ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", aliased_val),
+        ])
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.MANAGER_GATE.resolve(raw_aliased_val, arch="arm64")
+
+        raw_aliased_cli = _minimal_go_binary("macho", "arm64", [
+            ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", REAL_GET_HAS_VALID_AUTH_ARM64),
+            ("google3/third_party/jetski/cli/backend/backend.IneligibilityFromResult", stub_arm),
+            ("google3/third_party/jetski/cli/backend/backend.(*ServerBackend).handleAuthResult.func1", _arm64_cli_handler(x_base=0, w_val=0)),
+        ])
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.CLI_GATE.resolve(raw_aliased_cli, arch="arm64")
+
+        # 5) Unrelated boolean checks in Validate without struct-field attachment must be rejected.
+        unrelated_x64 = bytes.fromhex("807b08007405b807000000c3")  # cmp byte [rbx+8],0 ; je +5 ; mov eax,7 ; ret
+        raw_unrelated_x64 = _minimal_go_binary("elf", "x64", [
+            ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", REAL_GET_HAS_VALID_AUTH_X64),
+            ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", unrelated_x64),
+        ])
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.MANAGER_GATE.resolve(raw_unrelated_x64, arch="x64")
+
+        unrelated_arm64 = struct.pack("<4I", 0x39402023, 0x36000043, 0x528000E0, 0xD65F03C0)  # ldrb w3,[x1,#8]; tbz w3; mov w0,#7; ret
+        raw_unrelated_arm64 = _minimal_go_binary("macho", "arm64", [
+            ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", REAL_GET_HAS_VALID_AUTH_ARM64),
+            ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", unrelated_arm64),
+        ])
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.MANAGER_GATE.resolve(raw_unrelated_arm64, arch="arm64")
+
+        # 6) Mismatched ARM64 branch register, mismatched x64 CLI jump targets, and missing pclntab.
+        bad_arm64_val = struct.pack("<5I", 0x39402003, 0x36000064, 0xA94813E3, 0xA9061003, 0xD65F03C0)  # ldrb w3 vs tbz w4
+        raw_bad = _minimal_go_binary("macho", "arm64", [
+            ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", REAL_GET_HAS_VALID_AUTH_ARM64),
+            ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", bad_arm64_val),
+        ])
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.MANAGER_GATE.resolve(raw_bad, arch="arm64")
+
+        def bad_cli_targets(offsets, entryoff):
+            inelig = offsets["google3/third_party/jetski/cli/backend/backend.IneligibilityFromResult"]
+            prefix = b"\x48\x85\xc9\x0f\x84" + struct.pack("<i", 20) + b"\x80\x79\x08\x00\x0f\x85" + struct.pack("<i", 8)
+            call_rel = inelig - (entryoff + len(prefix) + 5)
+            return prefix + b"\xe8" + struct.pack("<i", call_rel) + b"\x90" * 16 + b"\xc3"
+        raw_bad_cli = _minimal_go_binary("elf", "x64", [
+            ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", REAL_GET_HAS_VALID_AUTH_X64),
+            ("google3/third_party/jetski/cli/backend/backend.IneligibilityFromResult", stub_x64),
+            ("google3/third_party/jetski/cli/backend/backend.(*ServerBackend).handleAuthResult.func1", bad_cli_targets),
+        ])
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.CLI_GATE.resolve(raw_bad_cli, arch="x64")
+
+        with self.assertRaises(manager.SignatureNotFound):
+            manager.CLI_GATE.resolve(_minimal_elf(code=b"\x90" * 32), arch="x64")
 
     def test_gate_uniqueness_and_architecture_routing(self):
         gate = manager.Gate(b"ORIG", b"DONE", b"DONE")
@@ -309,7 +856,7 @@ class CliAndWrapperTests(unittest.TestCase):
             lin_script = os.path.join(tmp, "usr_lib", "other.sh")
             os.makedirs(os.path.dirname(lin_wrapper))
             os.makedirs(os.path.dirname(lin_bin))
-            orig_elf = _minimal_elf(code=CLI_X64_BYTES)
+            orig_elf = _minimal_go_binary("elf", "x64", _shared_go_specs("x64"), text_start_mode="pie_rela")
             _write(lin_bin, orig_elf)
             _write(lin_script, b"#!/bin/sh\nexit 0\n")
             lin_shell = lin_bin.replace(os.sep, "/")
@@ -372,11 +919,8 @@ class CliAndWrapperTests(unittest.TestCase):
 class TransactionAndBackupTests(unittest.TestCase):
     @staticmethod
     def _shared_binary(arch="x64"):
-        if arch == "arm64":
-            code = CLI_ARM64_BYTES + b"\x00" * 8 + MANAGER_ARM64_BYTES
-            return bytearray(_minimal_macho(cputype=0x0100000C, code=code))
-        code = CLI_X64_BYTES + b"\x90" * 7 + EXTENSION_X64_BYTES
-        return bytearray(_minimal_pe(code=code))
+        fmt = "macho" if arch == "arm64" else "pe"
+        return _minimal_go_binary(fmt, arch, _shared_go_specs(arch))
 
     def test_binary_and_ide_patch_verify_rollback_and_restore(self):
         gate = manager.Gate(b"ORIG", b"DONE", b"DONE")
@@ -412,17 +956,20 @@ class TransactionAndBackupTests(unittest.TestCase):
                     with open(p2, "rb") as f:
                         self.assertEqual(f.read(), original)
 
-            # IDE patch, idempotency, restore, and ambiguity checks
-            ide_src = b"before;resetIsTierGCPTos(),this.account.isGoogleInternal;after"
-            ide_path = os.path.join(tmp, "main.js")
-            _write(ide_path, ide_src)
-            with mock.patch.object(manager, "_ide_cache_dirs", return_value=[]):
-                self.assertTrue(manager.ide_patch(ide_path))
-                self.assertEqual(manager.ide_status(ide_path)[0], "patched")
-                self.assertTrue(manager.ide_patch(ide_path))
-                self.assertTrue(manager.restore_file(ide_path, manager.ide_status))
-            with open(ide_path, "rb") as f:
-                self.assertEqual(f.read(), ide_src)
+            # IDE patch, idempotency, restore, resilient syntax variants, and ambiguity checks
+            for ide_src in (
+                b"before;resetIsTierGCPTos(),this.account.isGoogleInternal;after",
+                b"before;resetIsTierGCPTos(), this._svc.product?.isGoogleInternal;after",
+            ):
+                ide_path = os.path.join(tmp, "main.js")
+                _write(ide_path, ide_src)
+                with mock.patch.object(manager, "_ide_cache_dirs", return_value=[]):
+                    self.assertTrue(manager.ide_patch(ide_path))
+                    self.assertEqual(manager.ide_status(ide_path)[0], "patched")
+                    self.assertTrue(manager.ide_patch(ide_path))
+                    self.assertTrue(manager.restore_file(ide_path, manager.ide_status))
+                with open(ide_path, "rb") as f:
+                    self.assertEqual(f.read(), ide_src)
             orig_ide = b"resetIsTierGCPTos(),this.a.isGoogleInternal"
             for bad_ide in (orig_ide + b";" + orig_ide, orig_ide + b";" + manager.IDE_DONE):
                 with self.assertRaises(manager.SignatureAmbiguous):
@@ -462,7 +1009,13 @@ class TransactionAndBackupTests(unittest.TestCase):
                 self.assertEqual(f.read(), updated)
 
             # Failed second gate rolls back to first-gate state and preserves pristine backup
-            with mock.patch.object(manager.CLI_GATE_X64, "fix", b"\x90" * len(manager.CLI_GATE_X64.fix)):
+            orig_resolve = manager.CLI_GATE.resolve
+            def bad_cli_resolve(data, ranges=None, arch=None):
+                state, off, match = orig_resolve(data, ranges, arch)
+                if state == "unpatched":
+                    return state, off, manager.ResolvedPatch(b"\x90" * len(match.fix), match.desc, match.arch)
+                return state, off, match
+            with mock.patch.object(manager.CLI_GATE, "resolve", side_effect=bad_cli_resolve):
                 with open(path, "rb") as f:
                     after_ext = f.read()
                 self.assertEqual(manager.run("patch", ["cli"], {"cli": path}), 1)
@@ -497,7 +1050,7 @@ class TransactionAndBackupTests(unittest.TestCase):
         # Target mutated after backup is rejected before write
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             path = os.path.join(tmp, "agy.exe")
-            original = _minimal_pe(code=EXTENSION_X64_BYTES)
+            original = self._shared_binary("x64")
             _write(path, original)
             real_backup = manager.make_backup
             def tamper(*args, **kwargs):
@@ -511,13 +1064,24 @@ class TransactionAndBackupTests(unittest.TestCase):
                 self.assertEqual(f.read(), original)
 
         # Unsupported or ambiguous ARM64 extension refused before write or backup
-        fix = manager.MANAGER_GATE_ARM64.fix
-        patched_arm = fix + MANAGER_ARM64_BYTES[len(fix):]
-        for code in (EXTENSION_X64_BYTES, MANAGER_ARM64_BYTES * 2, MANAGER_ARM64_BYTES + patched_arm):
-            with (self.subTest(arm64_bad=len(code)), tempfile.TemporaryDirectory() as tmp,
+        val_single = struct.pack("<5I", 0x39402003, 0x36000063, 0xA94813E3, 0xA9061003, 0xD65F03C0)
+        val_patched = struct.pack("<5I", 0x52800023, 0x39002003, 0xA94813E3, 0xA9061003, 0xD65F03C0)
+        arm_getter = ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", REAL_GET_HAS_VALID_AUTH_ARM64)
+        bad_binaries = (
+            ("wrong_arch", _minimal_macho(cputype=0x0100000C, code=b"\x00" * 32)),
+            ("dup_unpatched", _minimal_go_binary("macho", "arm64", [
+                arm_getter,
+                ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", val_single + val_single),
+            ])),
+            ("mixed_state", _minimal_go_binary("macho", "arm64", [
+                arm_getter,
+                ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", val_single + val_patched),
+            ])),
+        )
+        for label, original in bad_binaries:
+            with (self.subTest(arm64_bad=label), tempfile.TemporaryDirectory() as tmp,
                   contextlib.redirect_stdout(io.StringIO())):
                 path = os.path.join(tmp, "agy")
-                original = _minimal_macho(cputype=0x0100000C, code=code)
                 _write(path, original)
                 self.assertEqual(manager.main(["patch", "extension", "--path-extension", path]), 1)
                 self.assertFalse(os.path.exists(path + manager.BAK))
@@ -897,11 +1461,27 @@ class DesktopProfileTests(unittest.TestCase):
               mock.patch.object(manager, "_mac_prepare_signature_backup"),
               contextlib.redirect_stdout(io.StringIO())):
             _, server, _ = self.fixture(tmp)
-            original = self.token_binary()
-            original[0x240:0x250] = MANAGER_ARM64_BYTES
-            struct.pack_into("<Q", original, 32 + 72 + 40, 0x50)
+            # Combine the real ARM64 fallback-token constructor with a minimal Go pclntab
+            # containing PersonalAuthValidator.Validate so both Manager and profile isolation work.
+            token_code = bytes.fromhex("03000090 63c83d91 a40380d2 e39306a9 e0230191 e10740b2 e20301aa 4791ac97 e18303a9")
+            original = _minimal_go_binary(
+                "macho",
+                "arm64",
+                [
+                    ("google3/third_party/jetski/language_server_pb/language_server_go_proto.(*AuthResult).GetHasValidAuth", REAL_GET_HAS_VALID_AUTH_ARM64),
+                    ("google3/third_party/jetski/language_server/auth_client/authclient.(*PersonalAuthValidator).Validate", _arm64_validator()),
+                ],
+                extra_text_prefix=token_code,
+            )
+            # Place fallback literal at offset 0xf72 within __TEXT (matches adrp+add 0x000+0xf72).
+            if len(original) < 0x1000:
+                original.extend(b"\0" * (0x1000 - len(original)))
+                struct.pack_into("<QQQQ", original, 32 + 24, 0x100000000, len(original), 0, len(original))
+            original[0xf72:0xf72 + 29] = b"jetski-standalone-oauth-token"
+            val_state, val_off, val_match = manager.MANAGER_GATE.resolve(original, arch="arm64")
+            self.assertEqual(val_state, "unpatched")
             patched = bytearray(original)
-            patched[0x240:0x248] = manager.MANAGER_GATE_ARM64.fix
+            patched[val_off:val_off + len(val_match.fix)] = val_match.fix
             _write(server, patched)
             _write(server + manager.BAK, original)
             self.assertEqual(manager.desktop_profile_create("work", {"manager": server}), 0)

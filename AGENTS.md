@@ -37,30 +37,12 @@ transaction coverage.
 - Never use a fixed file offset as the primary way to locate a gate.
 - Test both `unpatched` and `patched` recognition for every supported signature.
 
-## Signature style
+## Symbol-guided patching (`GoSymbolGate`)
 
-- Write every original and patched signature directly inside its `Gate` as an inline raw-bytes regular expression (`rb"..."`).
-- Do not build signatures from named regex fragments, module-level signature variables, f-strings, joins, or concatenated helper constants.
-- Adjacent raw-bytes literals inside the same `Gate` argument are allowed only to wrap a long regex across lines; Python must concatenate them implicitly.
-- Keep the complete signature visible at the `Gate` declaration so it can be reviewed as one unit.
-- Use regex wildcards or byte classes only for bytes that genuinely vary, such as relative branch displacements. Keep opcode, register, bit-number, and stable surrounding-instruction bytes constrained.
-- Add a short instruction-level comment above each binary gate explaining what the regex matches and what the replacement does.
-- A context callback such as `accept=` may be used when required to validate bytes immediately outside the regex match, but the signature itself must still remain an inline regex in the `Gate` declaration.
-- Keep only the latest verified signature for each target and architecture; replace obsolete layouts instead of retaining version compatibility.
-- When a signature changes, use bytes from the real build in a minimal regression test covering both `unpatched` and `patched` recognition. Remove tests for obsolete layouts; preserve shared safety and transaction tests.
-
-Example of the required formatting:
-
-```python
-EXAMPLE_GATE = Gate(
-    rb"\x01\x02....\x03"
-    rb"\x04\x05",
-    rb"\x06\x07....\x03"
-    rb"\x04\x05",
-    b"\x06\x07", desc="example", arch="arm64")
-```
-
-Do not rewrite the example above as separately named prefix, branch, or tail variables.
+- Go binary targets (`cli`, `manager`, `extension`) locate gates dynamically via Go `pclntab` symbols (`handleAuthResult*` + `IneligibilityFromResult`, `(*PersonalAuthValidator).Validate`, and `(*AuthResult).GetHasValidAuth`) and instruction-level decoding rather than brittle version-pinned regexes.
+- Keep instruction decoding pure Python stdlib, architecture-aware (`x64` and `arm64`), and format-aware (`PE`, `ELF`, `Mach-O`).
+- Any static `Gate` (such as `DESKTOP_TOKEN_GATE_ARM64`) must keep inline raw-bytes regexes and test both `unpatched` and `patched` recognition.
+- Verify both `unpatched` and `patched` recognition, register/field-offset synthesis, and safety rejections (mismatched registers/targets, duplicates, mixed states, missing `pclntab`).
 
 ## Testing new application builds
 
